@@ -12,7 +12,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
-from slack_shim import Binding, ProtocolError, SlackAPI, SlackShim, error, serve
+from slack_shim import Binding, ProtocolError, SlackAPI, SlackShim, error, main, serve
 
 BINDING = Binding("TTEST", "UOWNER", "UPEER", "DTEST")
 
@@ -442,6 +442,171 @@ class TransportTests(unittest.TestCase):
             self.assertFalse(db.exists())
 
 
+class ManagedTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.data = self.root / "data"
+        self.data.mkdir(mode=0o700)
+        self.source = Path(__file__).resolve().parent
+        self.manifest = json.loads((self.source / "ginno-connector.json").read_text())
+        self.entry = self.source / self.manifest["entry"]
+        self.hello = ("hello", {"versions": [1]})
+        self.fields = {
+            "team": BINDING.team, "account": BINDING.account, "peer": BINDING.peer, "dm": BINDING.dm,
+            "account_label": "测试号 A", "peer_label": "测试号 B",
+        }
+        self.display = Binding(**self.fields).display()
+        self.bound = {"binding_ref": BINDING.ref}
+
+    def private_json(self, name, value):
+        path = self.root / name
+        path.touch(mode=0o600)
+        path.write_text(json.dumps(value), encoding="utf-8")
+        return path
+
+    def configure(self, mode="review", **control):
+        config = self.private_json("config.json", {"mode": mode, "values": self.fields})
+        secrets = self.private_json("secrets.json", {"token": "xoxp-fake"})
+        self.private_json("slack-control.json", {"incoming": [], **control})
+        return ["--config", str(config), "--secrets", str(secrets), "--data-dir", str(self.data)]
+
+    def exchange(self, command, *requests, code=0):
+        lines = (
+            json.dumps({"type": "request", "id": str(i), "method": name, "params": params})
+            for i, (name, params) in enumerate(requests)
+        )
+        proc = subprocess.run(
+            [sys.executable, "-B", *command], cwd=self.data, text=True,
+            input="".join(line + "\n" for line in lines), capture_output=True, timeout=5,
+        )
+        self.assertEqual(proc.returncode, code, proc.stderr)
+        self.assertNotIn("xoxp-fake", proc.stdout + proc.stderr)
+        return [json.loads(line) for line in proc.stdout.splitlines()], proc.stderr
+
+    def managed(self, action, paths, *requests):
+        frames, stderr = self.exchange(
+            [str(self.source / "test_slack_shim.py"), "--fake-managed", str(self.root),
+             f"--ginno-{action}", *paths], *requests,
+        )
+        self.assertEqual(stderr, "")
+        replies = [frame for frame in frames if frame["type"] == "response"]
+        self.assertEqual([frame["id"] for frame in replies], [str(i) for i in range(len(requests))])
+        return replies, [frame for frame in frames if frame["type"] == "event"]
+
+    def calls(self):
+        return (self.root / "slack-calls.txt").read_text().splitlines()
+
+    def test_manifest_and_isolated_credential_free_probe(self):
+        self.assertEqual(self.manifest["manifest_version"], 1)
+        fields = {field["id"]: field for field in self.manifest["fields"]}
+        self.assertEqual(len(fields), len(self.manifest["fields"]))
+        self.assertEqual(set(fields), self.fields.keys() | {"token"})
+        self.assertEqual({name for name, field in fields.items() if field.get("secret")}, {"token"})
+        self.assertEqual(
+            {name for name, field in fields.items() if not field.get("required", True)},
+            {"account_label", "peer_label"},
+        )
+        pinned = self.root / "entry.py"
+        pinned.write_bytes(self.entry.read_bytes())
+        replies, stderr = self.exchange(
+            ["-I", "-S", str(pinned), "--ginno-probe"], self.hello,
+            ("hello", {"versions": [True, 2]}), ("bindings.list", {}),
+            ("sync.head", self.bound), ("send.submit", self.bound),
+        )
+        self.assertEqual(stderr, "")
+        self.assertEqual(list(self.data.iterdir()), [])
+        self.assertEqual(len(replies), 5)
+        result = replies[0]["result"]
+        self.assertEqual(result["version"], self.manifest["protocol_version"])
+        self.assertTrue(result["capabilities"]["requires_confirmation"])
+        self.assertEqual(result["capabilities"]["auto_reply_cursor"], self.manifest["auto_reply"])
+        self.assertEqual([reply["error"]["code"] for reply in replies[1:]],
+                         ["INCOMPATIBLE_VERSION", "UNSUPPORTED", "UNSUPPORTED", "UNSUPPORTED"])
+
+    def test_check_reads_only_selected_dm_and_history(self):
+        paths = self.configure()
+        forbidden = ["sync.open", "sync.ack", "send.lookup", "send.submit", "send.authorize"]
+        replies, events = self.managed(
+            "check", paths, self.hello, ("bindings.list", {}), ("sync.head", self.bound),
+            *((method, self.bound) for method in forbidden),
+            ("sync.head", {"binding_ref": "different-binding"}),
+        )
+        self.assertEqual(events, [])
+        self.assertNotIn("auto_reply_cursor", replies[0]["result"]["capabilities"])
+        self.assertEqual(replies[1]["result"], {"bindings": [self.display]})
+        self.assertEqual(replies[2]["result"], {"cursor": 0})
+        self.assertEqual([reply["error"]["code"] for reply in replies[3:]],
+                         ["UNSUPPORTED"] * len(forbidden) + ["UNKNOWN_BINDING"])
+        self.assertEqual(self.calls(), ["auth.test", "conversations.info", "conversations.history"])
+        self.assertEqual(list(self.data.iterdir()), [])
+
+    def test_check_reports_unreadable_history_and_invalid_auto_binding(self):
+        replies, events = self.managed(
+            "check", self.configure(history_error="AUTH_REQUIRED"), self.hello,
+            ("bindings.list", {}), ("sync.head", self.bound),
+        )
+        self.assertEqual(events, [])
+        self.assertTrue(replies[1]["ok"])
+        self.assertEqual(replies[2]["error"]["code"], "AUTH_REQUIRED")
+        self.assertEqual(self.calls(), ["auth.test", "conversations.info", "conversations.history"])
+        (self.root / "slack-calls.txt").unlink()
+        replies, events = self.managed(
+            "check", self.configure("auto", user="UOTHER"), self.hello, ("bindings.list", {}),
+        )
+        self.assertEqual(events, [])
+        self.assertEqual([reply["error"]["code"] for reply in replies], ["UNKNOWN_BINDING", "NOT_READY"])
+        self.assertEqual(self.calls(), ["auth.test"])
+
+    def test_run_reuses_binding_and_persists_receipt(self):
+        paths = self.configure("auto")
+        check, events = self.managed("check", paths, self.hello, ("bindings.list", {}),
+                                     ("sync.head", self.bound))
+        self.assertEqual(events, [])
+        self.assertTrue(check[0]["result"]["capabilities"]["auto_reply_cursor"])
+        self.assertEqual(self.calls(), ["auth.test", "conversations.info"] * 2 + ["conversations.history"])
+        opening = {**self.bound, "send_key": "opening", "text": "已确认首条"}
+        auto = {**self.bound, "send_key": "auto", "text": "后续自动回复"}
+        replies, _ = self.managed(
+            "run", paths, self.hello, ("bindings.list", {}), ("sync.open", {**self.bound, "after": 0}),
+            ("send.submit", {**opening, "approved_cursor": 0}), ("sync.head", self.bound),
+            ("sync.ack", {**self.bound, "cursor": 2}), ("send.submit", {**auto, "auto_reply_cursor": 2}),
+        )
+        self.assertEqual(replies[0]["result"], check[0]["result"])
+        self.assertEqual(replies[1]["result"], check[1]["result"])
+        self.assertEqual(replies[3]["result"]["state"], "accepted")
+        self.assertEqual(replies[5]["result"], {"acked": 2})
+        self.assertEqual(replies[6]["result"]["state"], "accepted")
+        self.assertTrue((self.data / "slack-dm.sqlite3").is_file())
+        writes = self.calls().count("chat.postMessage")
+        self.assertEqual(writes, 2)
+        paths = self.configure("auto", unknown=True)
+        ambiguous, _ = self.managed(
+            "run", paths, self.hello, ("sync.open", {**self.bound, "after": 3}),
+            ("sync.ack", {**self.bound, "cursor": 4}),
+            ("send.submit", {**auto, "send_key": "uncertain", "auto_reply_cursor": 4}),
+        )
+        self.assertEqual(ambiguous[3]["result"], {"state": "unknown"})
+        restarted, events = self.managed(
+            "run", paths, self.hello, ("send.lookup", {**self.bound, "send_key": "auto"}),
+            ("send.lookup", {**self.bound, "send_key": "uncertain"}),
+        )
+        self.assertEqual(events, [])
+        self.assertEqual(restarted[1]["result"], replies[6]["result"])
+        self.assertEqual(restarted[2]["result"], ambiguous[3]["result"])
+        self.assertEqual(self.calls().count("chat.postMessage"), writes + 1)
+
+    def test_configured_cli_rejects_nonprivate_secrets_before_creating_ledger(self):
+        paths = self.configure()
+        (self.root / "secrets.json").chmod(0o644)
+        output, stderr = self.exchange(["-I", "-S", str(self.entry), "--ginno-run", *paths],
+                                       self.hello, code=1)
+        self.assertEqual(output, [])
+        self.assertEqual(stderr, "UNSAFE_FILE_PERMISSIONS\n")
+        self.assertEqual(list(self.data.iterdir()), [])
+
+
 class StdioSlack(FakeSlack):
     def call(self, method, params, deadline):
         if method == "conversations.history" and len(self.history_args) == 1:
@@ -475,6 +640,20 @@ class HostTestSlack(FakeSlack):
         return super().call(method, params, deadline)
 
 
+class ManagedTestSlack(HostTestSlack):
+    def __init__(self, directory, token):
+        super().__init__(directory)
+        assert token == "xoxp-fake"
+        control = json.loads((directory / "slack-control.json").read_text())
+        self.user = control.get("user", self.user)
+        self.history_error = control.get("history_error")
+
+    def call(self, method, params, deadline):
+        with (self.directory / "slack-calls.txt").open("a") as stream:
+            stream.write(method + "\n")
+        return super().call(method, params, deadline)
+
+
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--fake-stdio":
         with closing(sqlite3.connect(sys.argv[2])) as database:
@@ -484,5 +663,9 @@ if __name__ == "__main__":
         with closing(sqlite3.connect(directory / "slack.sqlite3")) as database:
             shim = SlackShim(database, BINDING, HostTestSlack(directory), allow_auto_replies=sys.argv[3] == "auto")
             serve(shim, poll_seconds=300)
+    elif len(sys.argv) >= 4 and sys.argv[1] == "--fake-managed":
+        directory = Path(sys.argv[2])
+        with patch("slack_shim.SlackAPI", lambda token: ManagedTestSlack(directory, token)):
+            sys.exit(main(sys.argv[3:]))
     else:
         unittest.main()

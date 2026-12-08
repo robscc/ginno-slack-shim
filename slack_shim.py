@@ -20,8 +20,10 @@ from urllib.parse import urlencode
 import fcntl
 
 MAX_FRAME = 256 * 1024
+MAX_CONFIG = 1024 * 1024
 HISTORY_LIMIT = 15
 MAX_PAGES = 10
+DEFAULT_POLL_SECONDS = 10
 REQUEST_BUDGET = 8.0  # ShimPool waits 10s for ordinary requests.
 CAPABILITIES = {
     "typing": False,
@@ -146,16 +148,41 @@ def read_result(result):
     raise error("SLACK_UNAVAILABLE")
 
 
-class SlackShim:
-    def __init__(self, db, binding, api, *, allow_auto_replies=False):
+class Handshake:
+    def __init__(self, allow_auto_replies):
+        self.allow_auto_replies = allow_auto_replies
+        self.negotiated = False
+        self.sent_cursor = None
+
+    def request(self, method, params):
+        if method != "hello":
+            raise error("UNSUPPORTED")
+        versions = params.get("versions")
+        if not isinstance(versions, list) or not any(type(v) is int and v == 1 for v in versions):
+            raise error("INCOMPATIBLE_VERSION")
+        self.authorize_hello()
+        self.negotiated = True
+        capabilities = dict(CAPABILITIES)
+        if self.allow_auto_replies:
+            capabilities["auto_reply_cursor"] = True
+        return {"version": 1, "capabilities": capabilities}, None
+
+    def authorize_hello(self):
+        pass
+
+    def outgoing(self):
+        return ()
+
+
+class SlackShim(Handshake):
+    def __init__(self, db, binding, api, *, allow_auto_replies=False, mode=None):
+        super().__init__(allow_auto_replies)
         self.db = db
         self.db.row_factory = sqlite3.Row
         self.binding = binding
         self.api = api
-        self.allow_auto_replies = allow_auto_replies
-        self.negotiated = False
+        self.mode = mode
         self.verified = False
-        self.sent_cursor = None
         self.acked = 0
         self.db.executescript("""
             PRAGMA synchronous = FULL;
@@ -417,19 +444,18 @@ class SlackShim:
             pass  # The durable reservation remains unknown. Never attempt another write.
         return self.receipt(self.delivery(key))
 
+    def authorize_hello(self):
+        if self.mode and self.allow_auto_replies:
+            # The host reads capabilities before it asks for the binding.
+            self.negotiated = False
+            self.verify_binding(time.monotonic() + REQUEST_BUDGET)
+
     def request(self, method, params):
-        deadline = time.monotonic() + REQUEST_BUDGET
         if method == "hello":
-            versions = params.get("versions")
-            if not isinstance(versions, list) or not any(
-                type(v) is int and v == 1 for v in versions
-            ):
-                raise error("INCOMPATIBLE_VERSION")
-            self.negotiated = True
-            capabilities = dict(CAPABILITIES)
-            if self.allow_auto_replies:
-                capabilities["auto_reply_cursor"] = True
-            return {"version": 1, "capabilities": capabilities}, None
+            return super().request(method, params)
+        if self.mode == "check" and method not in ("bindings.list", "sync.head"):
+            raise error("UNSUPPORTED")
+        deadline = time.monotonic() + REQUEST_BUDGET
         if not self.negotiated:
             raise error("NOT_READY")
         if method == "bindings.list":
@@ -566,50 +592,141 @@ def private_file(path, flags):
         os.close(fd)
 
 
-def main():
+def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--team", required=True)
-    parser.add_argument("--account", required=True)
-    parser.add_argument("--peer", required=True)
-    parser.add_argument("--dm", required=True)
-    parser.add_argument("--account-label", default="")
-    parser.add_argument("--peer-label", default="")
-    parser.add_argument("--token-file", required=True)
-    parser.add_argument("--db", required=True)
-    parser.add_argument(
+    managed = parser.add_argument_group("Ginno managed connector")
+    modes = managed.add_mutually_exclusive_group()
+    modes.add_argument("--ginno-probe", dest="mode", action="store_const", const="probe")
+    modes.add_argument("--ginno-check", dest="mode", action="store_const", const="check")
+    modes.add_argument("--ginno-run", dest="mode", action="store_const", const="run")
+    managed.add_argument("--config")
+    managed.add_argument("--secrets")
+    managed.add_argument("--data-dir")
+
+    standalone = parser.add_argument_group("Standalone Slack shim")
+    standalone.add_argument("--team")
+    standalone.add_argument("--account")
+    standalone.add_argument("--peer")
+    standalone.add_argument("--dm")
+    standalone.add_argument("--account-label")
+    standalone.add_argument("--peer-label")
+    standalone.add_argument("--token-file")
+    standalone.add_argument("--db")
+    standalone.add_argument(
         "--allow-auto-replies", action="store_true",
         help="Allow this DM to use mandate-authorized replies after the approved opening",
     )
-    parser.add_argument(
-        "--poll-seconds", type=int, default=10, choices=range(1, 301), metavar="1–300"
+    standalone.add_argument(
+        "--poll-seconds", type=int, choices=range(1, 301), metavar="1–300"
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    paths = (args.config, args.secrets, args.data_dir)
+    required = (args.team, args.account, args.peer, args.dm, args.token_file, args.db)
+    manual = (*required, args.account_label, args.peer_label, args.poll_seconds)
+    if args.mode:
+        if any(value is not None for value in manual) or args.allow_auto_replies:
+            parser.error("Ginno modes and standalone options cannot be combined")
+        if args.mode == "probe" and any(path is not None for path in paths):
+            parser.error("--ginno-probe takes no configuration paths")
+        if args.mode != "probe" and not all(path and os.path.isabs(path) for path in paths):
+            parser.error("--ginno-check and --ginno-run require absolute --config, --secrets and --data-dir")
+    elif any(path is not None for path in paths) or not all(required):
+        parser.error("standalone mode requires --team, --account, --peer, --dm, --token-file and --db")
+    return args
+
+
+def checked_binding(team, account, peer, dm, account_label="", peer_label=""):
     if (
-        not re.fullmatch(r"T[A-Z0-9]+", args.team)
-        or not re.fullmatch(r"D[A-Z0-9]+", args.dm)
-        or not all(re.fullmatch(r"[UW][A-Z0-9]+", user) for user in (args.account, args.peer))
-        or args.account == args.peer
+        not re.fullmatch(r"T[A-Z0-9]+", team)
+        or not re.fullmatch(r"D[A-Z0-9]+", dm)
+        or not all(re.fullmatch(r"[UW][A-Z0-9]+", user) for user in (account, peer))
+        or account == peer
     ):
-        parser.error("invalid Slack team, account, peer or DM ID")
-    if any(
-        label and (not label.strip() or len(label) > 200)
-        for label in (args.account_label, args.peer_label)
-    ):
-        parser.error("labels must contain 1–200 characters")
-    binding = Binding(
-        args.team, args.account, args.peer, args.dm, args.account_label, args.peer_label
-    )
+        raise error("INVALID_SLACK_BINDING")
+    for label in (account_label, peer_label):
+        if label and (not label.strip() or len(label) > 200):
+            raise error("INVALID_SLACK_LABEL")
+        label.encode("utf-8")
+    return Binding(team, account, peer, dm, account_label, peer_label)
+
+
+def checked_token(token):
+    if not isinstance(token, str) or not re.fullmatch(r"xoxp-[A-Za-z0-9-]{1,4090}", token):
+        raise error("INVALID_USER_TOKEN_FILE")
+    return token
+
+
+def read_private_json(path):
+    with private_file(path, os.O_RDONLY) as fd, os.fdopen(fd, "rb", closefd=False) as stream:
+        raw = stream.read(MAX_CONFIG + 1)
+    if len(raw) > MAX_CONFIG:
+        raise error("INVALID_GINNO_CONFIG")
     try:
-        with private_file(args.token_file, os.O_RDONLY) as fd:
-            token = os.read(fd, 4097).decode("ascii").strip()
-            if not re.fullmatch(r"xoxp-[A-Za-z0-9-]{1,4090}", token):
-                raise error("INVALID_USER_TOKEN_FILE")
-        # BSD flock on the database itself conflicts with SQLite's locks on macOS.
-        with private_file(args.db + ".lock", os.O_RDWR | os.O_CREAT) as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            with private_file(args.db, os.O_RDWR | os.O_CREAT), closing(sqlite3.connect(args.db)) as db:
-                shim = SlackShim(db, binding, SlackAPI(token), allow_auto_replies=args.allow_auto_replies)
-                serve(shim, args.poll_seconds)
+        value = json.loads(raw)
+    except (ValueError, RecursionError):
+        raise error("INVALID_GINNO_CONFIG") from None
+    if not isinstance(value, dict):
+        raise error("INVALID_GINNO_CONFIG")
+    return value
+
+
+def managed_config(args):
+    config = read_private_json(args.config)
+    values = config.get("values")
+    mode = config.get("mode")
+    required = {"team", "account", "peer", "dm"}
+    optional = {"account_label", "peer_label"}
+    if (
+        set(config) != {"mode", "values"}
+        or mode not in ("review", "auto")
+        or not isinstance(values, dict)
+        or not required <= values.keys() <= (required | optional)
+        or not all(isinstance(value, str) and len(value) <= 4096 for value in values.values())
+    ):
+        raise error("INVALID_GINNO_CONFIG")
+    binding = checked_binding(**values)
+    secrets = read_private_json(args.secrets)
+    if set(secrets) != {"token"}:
+        raise error("INVALID_GINNO_CONFIG")
+    return binding, checked_token(secrets["token"]), mode == "auto"
+
+
+def run_persistent(path, binding, token, allow_auto_replies, poll_seconds, *, mode=None):
+    # BSD flock on the database itself conflicts with SQLite's locks on macOS.
+    with private_file(path + ".lock", os.O_RDWR | os.O_CREAT) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with private_file(path, os.O_RDWR | os.O_CREAT), closing(sqlite3.connect(path)) as db:
+            shim = SlackShim(
+                db, binding, SlackAPI(token), allow_auto_replies=allow_auto_replies, mode=mode,
+            )
+            serve(shim, poll_seconds)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    try:
+        if args.mode == "probe":
+            serve(Handshake(allow_auto_replies=True), DEFAULT_POLL_SECONDS)
+        elif args.mode:
+            binding, token, allow_auto_replies = managed_config(args)
+            if args.mode == "check":
+                with closing(sqlite3.connect(":memory:")) as db:
+                    shim = SlackShim(
+                        db, binding, SlackAPI(token), allow_auto_replies=allow_auto_replies, mode="check",
+                    )
+                    serve(shim, DEFAULT_POLL_SECONDS)
+            else:
+                path = os.path.join(args.data_dir, "slack-dm.sqlite3")
+                run_persistent(path, binding, token, allow_auto_replies, DEFAULT_POLL_SECONDS, mode="run")
+        else:
+            binding = checked_binding(
+                args.team, args.account, args.peer, args.dm, args.account_label or "", args.peer_label or "",
+            )
+            with private_file(args.token_file, os.O_RDONLY) as fd:
+                token = checked_token(os.read(fd, 4097).decode("ascii").strip())
+            run_persistent(
+                args.db, binding, token, args.allow_auto_replies, args.poll_seconds or DEFAULT_POLL_SECONDS,
+            )
     except (OSError, sqlite3.Error, UnicodeError, ProtocolError) as exc:
         code = exc.code if isinstance(exc, ProtocolError) else "LOCAL_IO_ERROR"
         print(code, file=sys.stderr)

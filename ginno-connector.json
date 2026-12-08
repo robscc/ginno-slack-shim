@@ -1,0 +1,17 @@
+{
+  "manifest_version": 1,
+  "protocol_version": 1,
+  "id": "slack-dm",
+  "name": "Slack 单聊",
+  "entry": "slack_shim.py",
+  "auto_reply": true,
+  "fields": [
+    {"id": "team", "label": "Slack 工作区 ID（T…）"},
+    {"id": "account", "label": "登录账号 ID（U… 或 W…）"},
+    {"id": "peer", "label": "对方账号 ID（U… 或 W…）"},
+    {"id": "dm", "label": "已有单聊 ID（D…）"},
+    {"id": "account_label", "label": "登录账号显示名", "required": false},
+    {"id": "peer_label", "label": "对方账号显示名", "required": false},
+    {"id": "token", "label": "Slack 用户令牌（xoxp）", "secret": true}
+  ]
+}

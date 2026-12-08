@@ -8,10 +8,33 @@
 
 ```bash
 python3 test_slack_shim.py -v
-ruff check {slack_shim,test_slack_shim}.py
+ruff check .
 ```
 
-## 两个测试账号的联调配置
+## 在 Ginno 中安装
+
+使用支持[代聊连接器 v1](https://github.com/robscc/ginno/blob/main/docs/delegated-connectors.md)的 Ginno。将包含 `ginno-connector.json` 的仓库 HTTPS Git 地址填入代聊插件管理页，确认安装。Ginno 拉取仓库默认分支并固定提交，然后运行 `--ginno-probe` 检查协议。安装阶段无需 Slack 凭据或连接 Slack。
+
+安装完成后填入 Slack 工作区 ID、令牌所属账号 ID、对方账号 ID 和已有单聊 ID。两个显示名可选。将 Slack User OAuth Token 填入令牌字段。所需权限见下文的独立运行配置。选择「测试连接」后，Ginno 核对授权账号、指定单聊身份以及历史读取权限。测试通过后保存，再到委托窗口核对绑定。默认逐条确认。启用自动档仍需在委托中选择自动回复，并人工确认首条外发。
+
+Ginno 使用 `python3 -I -S -B <入口>` 启动以下模式，将 JSON Lines 请求写入 stdin，从 stdout 读取协议帧。
+
+| 参数 | 行为 |
+|---|---|
+| `--ginno-probe` | 只接受 `hello`，核对协议版本并声明清单中的自动回复能力。 |
+| `--ginno-check --config <路径> --secrets <路径> --data-dir <路径>` | 只接受 `hello`、`bindings.list`、`sync.head`。验证 Slack 授权、单聊和历史，使用进程内台账。 |
+| `--ginno-run --config <路径> --secrets <路径> --data-dir <路径>` | 运行完整协议，将游标及投递台账保存在数据目录的 `slack-dm.sqlite3`。 |
+
+宿主传入绝对路径。配置文件形如 `{"mode":"review","values":{"team":"TTEST","account":"UOWNER","peer":"UPEER","dm":"DTEST"}}`，可选显示名字段是 `account_label` 和 `peer_label`。凭据放在独立 JSON 对象的 `token` 字段中。两份文件由当前用户独占，权限为 `0600` 或 `0400`。正式运行的数据目录须由宿主预先创建。`review` 使用逐条确认。`auto` 在握手时验证账号及单聊，再向宿主声明自动回复能力。两种模式按同一组 Slack ID 计算绑定标识。
+
+从本机 Git 提交验证安装握手时，可克隆包含插件清单的分支并在克隆目录执行下列命令。输出应为 `ok: true`、`version: 1`，且 `capabilities.auto_reply_cursor` 为 `true`。
+
+```bash
+printf '%s\n' '{"type":"request","id":"probe","method":"hello","params":{"versions":[1]}}' |
+  python3 -I -S -B slack_shim.py --ginno-probe
+```
+
+## 独立运行及两个测试账号的联调配置
 
 1. 记录工作区 `T…`、账号 A 的 `U…` 或 `W…`、账号 B 的 `U…` 或 `W…`，以及这两个账号已存在的 `D…` 单聊 ID。使用 A 的 Slack User OAuth Token（`xoxp-…`）。需具备 `im:read`、`im:history` 和 `chat:write` 权限，分别用于 `conversations.info`、`conversations.history` 和 `chat.postMessage`。账号由 `auth.test` 核对。
 2. 通过本机安全的编辑器把凭据保存为仅当前用户可读的文件（`0600` 或 `0400`），单行写入令牌。凭据文件和 SQLite 台账分别放到当前用户专用目录（目录权限 `0700`）。命令参数只传文件路径。SQLite 台账包含会话正文，联调重启时复用同一个台账。
