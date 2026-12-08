@@ -1,0 +1,7 @@
+__pycache__/
+.ruff_cache/
+.venv/
+*.sqlite3*
+*.db*
+.env
+*.token
